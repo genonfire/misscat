@@ -16,7 +16,7 @@ from misscat import GhError, MissCatError, _write_atomic, resolve_repo_arg
 
 from . import __version__
 from .github import NO_REVIEW_LABEL, GhClient, OpenPR, TransientGhError, pr_labels
-from .protocol import PLUS1, READY, WAITING, Verdict, evaluate
+from .protocol import PLUS1, READY, WAITING, Verdict, approved_plus1, evaluate
 
 log = logging.getLogger("badcat")
 
@@ -250,14 +250,13 @@ class Watcher:
             log.warning("%s", message)
         self.last_error = message
 
-    def _verdict(self, number: int, head: str) -> Verdict:
-        return evaluate(self.client.reviews(number), head, self.trusted)
-
-    def _review_ready(self, stage: str, labels: frozenset[str]) -> bool:
-        # no-review beats every stage and label. --merge=2 permits +1 only for batch;
-        # urgent overrides batch if both appear.
+    def _review_ready(self, reviews: list, head: str, verdict: Verdict,
+                      labels: frozenset[str]) -> bool:
+        # no-review beats every stage and label: only an approved +1 passes it, in either
+        # merge level. --merge=2 otherwise permits +1 only for batch; urgent overrides batch.
         if NO_REVIEW_LABEL in labels:
-            return False
+            return approved_plus1(reviews, head, self.trusted)
+        stage = verdict.stage
         return stage == READY or (
             stage == PLUS1 and (self.merge_level == 1 or
                                 (self.merge_level == 2 and "batch" in labels
@@ -267,12 +266,12 @@ class Watcher:
     def _process(self, pr: OpenPR) -> None:
         reviews = self.client.reviews(pr.number)
         verdict = evaluate(reviews, pr.head, self.trusted)
-        eligible = self._review_ready(verdict.stage, pr.labels)
+        eligible = self._review_ready(reviews, pr.head, verdict, pr.labels)
         gate, labels = None, pr.labels
         if eligible:
             raw = self.client.pr(pr.number)
             labels = pr_labels(raw)  # labels may have changed since the listing
-            eligible = self._review_ready(verdict.stage, labels)
+            eligible = self._review_ready(reviews, pr.head, verdict, labels)
             if eligible:
                 gate = merge_gate(self.client, raw, pr.head)
         self._report(pr, reviews, verdict, gate, labels)
@@ -299,7 +298,7 @@ class Watcher:
         if note and (prev is None or prev.get("note") != note):
             log.info("PR #%d: %s", pr.number, note)
         entry = {"head": pr.head, "reviews": [r.id for r in submitted], "note": note, "gate": None}
-        if self._review_ready(verdict.stage, labels):
+        if self._review_ready(reviews, pr.head, verdict, labels):
             entry["gate"] = "ok" if gate is None else gate
             if prev is None or prev.get("head") != pr.head or prev.get("gate") != entry["gate"]:
                 if gate is None:
@@ -311,10 +310,11 @@ class Watcher:
 
     def _merge(self, pr: OpenPR) -> None:
         # Re-read everything from GitHub immediately before the only write.
-        verdict = self._verdict(pr.number, pr.head)
+        reviews = self.client.reviews(pr.number)
+        verdict = evaluate(reviews, pr.head, self.trusted)
         raw = self.client.pr(pr.number)
         labels = pr_labels(raw)
-        if not self._review_ready(verdict.stage, labels):
+        if not self._review_ready(reviews, pr.head, verdict, labels):
             log.info("PR #%d: review state or labels changed, not merging", pr.number)
             return
         reason = merge_gate(self.client, raw, pr.head)
@@ -370,6 +370,7 @@ def main(argv: Optional[list] = None) -> int:
             "With --merge (equivalent to --merge=1), require a valid +1.\n"
             "With --merge=2, require +1 then +2 (batch PRs: +1); both modes still require no -1,\n"
             "passing CI and a clean GitHub mergeability state.\n"
+            "A no-review PR is eligible only with a trusted +1 and GitHub approval on its HEAD.\n"
             "Trusted reviewers: --trusted-reviewer LOGIN (repeatable), default the `gh` user.\n"
             "CI is discovered automatically: every check run, workflow run and commit status on the\n"
             "HEAD must pass, and at least one GitHub Actions check must have succeeded (skipped\n"

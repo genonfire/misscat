@@ -298,6 +298,31 @@ class WatcherTests(unittest.TestCase):
                         self.assertEqual(c.calls, [])
                         self.assertFalse(any(e.get("gate") for e in w.state.prs.values()))
 
+    def test_no_review_merges_with_approved_plus1(self):
+        approval = lambda text="+1", **kw: rev(None, A, state="APPROVED", text=text, **kw)
+        for merge in (1, 2):
+            for reviews in (seq(approval()), seq(rev("-1", A), approval("+1\r\n\r\nok")),
+                            seq(rev("+1", A), approval("")), seq(approval(""), rev("+1", A))):
+                with self.subTest(merge=merge, reviews=[r.body for r in reviews]):
+                    c = FakeClient(reviews=reviews, labels=("no-review",))
+                    c.raw["labels"] = [{"name": "no-review"}]
+                    self.run_cycle(self.watcher(c, merge=merge))
+                    self.assertEqual(c.calls, [("merge", 7, A)])
+
+    def test_no_review_approval_needs_plus1_trust_head_and_no_later_hold(self):
+        approval = lambda text="+1", sha=A, **kw: rev(None, sha, state="APPROVED", text=text, **kw)
+        for reviews in (seq(approval("lgtm")), seq(approval("+10")), seq(approval(sha=B)),
+                        seq(approval(login="eve")), seq(approval(body("+1", B))),
+                        seq(rev(None, A, state="DISMISSED", text="+1")),
+                        seq(approval(), rev("-1", A)),
+                        seq(approval(), rev(None, A, state="CHANGES_REQUESTED", text="x")),
+                        seq(approval(), rev(None, A, text="wait"))):
+            with self.subTest(reviews=[(r.state, r.body[:5], r.login) for r in reviews]):
+                c = FakeClient(reviews=reviews, labels=("no-review",))
+                c.raw["labels"] = [{"name": "no-review"}]
+                self.run_cycle(self.watcher(c, merge=1))
+                self.assertEqual(c.calls, [])
+
     def test_no_review_label_is_exact_and_removal_restores_eligibility(self):
         c = FakeClient(reviews=seq(rev("+1", A), rev("+2", A)), labels=("No-Review",))
         self.run_cycle(self.watcher(c, merge=2))
