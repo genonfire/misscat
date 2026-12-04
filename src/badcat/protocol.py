@@ -8,6 +8,8 @@ A review authorizes only if its raw body starts with exactly:
 
 and it is a submitted COMMENTED review whose commit_id equals the header SHA and the PR's
 current HEAD, written by a trusted reviewer. Anything else never authorizes.
+
+The one exception is `approved_plus1`, used only for `no-review` PRs.
 """
 from __future__ import annotations
 
@@ -98,3 +100,28 @@ def evaluate(reviews: list, head: str, trusted: frozenset) -> Verdict:
     if stage == WAITING and untrusted:
         detail = "ignored untrusted reviewer(s): " + ", ".join(sorted(untrusted))
     return Verdict(stage, detail, plus1)
+
+
+def approved_plus1(reviews: list, head: str, trusted: frozenset) -> bool:
+    """True when trusted reviewers have both approved and `+1`'d exactly this HEAD.
+
+    The `+1` is either the approval's own first line (no HEAD header needed: GitHub's
+    commit_id pins it) or a strict protocol `+1`. Any other later trusted review on this
+    HEAD (`-1`, change request, comment) cancels both. A dismissed approval never counts.
+    """
+    approved = plus1 = False
+    for review in sorted(reviews, key=lambda r: (r.submitted_at or "", r.id)):
+        if (not review.submitted_at or review.state in ("DISMISSED", "PENDING")
+                or review.commit_id != head or (review.login or "").lower() not in trusted):
+            continue
+        parsed = parse_header(review.body)
+        marked = ((review.body or "").split("\n", 1)[0].rstrip() == "+1"
+                  and (parsed is None or parsed[1] == head))
+        if review.state == "APPROVED":
+            approved = True
+            plus1 = plus1 or marked
+        elif evaluate([review], head, trusted).stage == PLUS1:
+            plus1 = True
+        else:
+            approved = plus1 = False
+    return approved and plus1
