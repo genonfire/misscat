@@ -6,13 +6,17 @@ import json
 import logging
 import os
 import shutil
+import re
 import sys
+import threading
 import time
-from contextlib import contextmanager
+import zlib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
-from misscat import GhError, MissCatError, _write_atomic, resolve_repo_arg
+from misscat import (GhError, MissCatError, _write_atomic, canonical_repo, resolve_repo_arg,
+                     resolve_repo_dir)
 
 from . import __version__
 from .github import NO_REVIEW_LABEL, GhClient, OpenPR, TransientGhError, pr_labels
@@ -90,8 +94,8 @@ def merger_lock(repo: str):
 class NotifyState:
     """Last reported status per PR. Only dedupes notifications; never authorizes a merge."""
 
-    def __init__(self, path: Path):
-        self.path, self.prs = path, {}
+    def __init__(self, path: Path, logger=None):
+        self.path, self.prs, self.log = path, {}, logger or log
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if raw.get("version") != STATE_VERSION or not isinstance(raw.get("prs"), dict):
@@ -100,7 +104,7 @@ class NotifyState:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, AttributeError, TypeError) as exc:
-            log.warning("ignoring unreadable notification state %s (%s)", path, exc)
+            self.log.warning("ignoring unreadable notification state %s (%s)", path, exc)
 
     def get(self, number: int) -> Optional[dict]:
         return self.prs.get(str(number))
@@ -119,7 +123,7 @@ class NotifyState:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(self.path, json.dumps({"version": STATE_VERSION, "prs": self.prs}))
         except OSError as exc:
-            log.warning("cannot save notification state: %s", exc)
+            self.log.warning("cannot save notification state: %s", exc)
 
 
 def first_line(body: Optional[str]) -> str:
@@ -195,8 +199,11 @@ class Watcher:
         trusted: frozenset,
         merge: bool = False,
         sleep: Callable[[float], None] = time.sleep,
+        logger=None,
+        stop: Optional[threading.Event] = None,
     ):
         self.repo, self.client, self.state = repo, client, state
+        self.log, self.stop = logger or log, stop
         # Preserve direct callers that pass the old boolean merge=True/False.
         # The CLI now supplies None (notify only), 1 (+1), or 2 (+2).
         if merge is True:
@@ -214,6 +221,15 @@ class Watcher:
     def run_forever(self) -> None:
         while True:
             self.sleep(self.cycle())
+
+    def run(self, stop: threading.Event) -> None:
+        """Poll until `stop` is set (used by the multi-repository supervisor)."""
+        self.stop = stop
+        while not stop.is_set():
+            stop.wait(self.cycle())
+
+    def _stopping(self) -> bool:
+        return self.stop is not None and self.stop.is_set()
 
     def cycle(self) -> float:
         """One poll; returns the delay before the next one."""
@@ -247,7 +263,7 @@ class Watcher:
     def _error(self, what: str, exc: Exception) -> None:
         message = f"{what}: {exc}"
         if message != self.last_error:  # report a persisting error once
-            log.warning("%s", message)
+            self.log.warning("%s", message)
         self.last_error = message
 
     def _review_ready(self, reviews: list, head: str, verdict: Verdict,
@@ -275,7 +291,7 @@ class Watcher:
             if eligible:
                 gate = merge_gate(self.client, raw, pr.head)
         self._report(pr, reviews, verdict, gate, labels)
-        if eligible and gate is None and self.merge:
+        if eligible and gate is None and self.merge and not self._stopping():
             self._merge(pr)
 
     def _report(self, pr: OpenPR, reviews: list, verdict: Verdict, gate: Optional[str],
@@ -284,28 +300,28 @@ class Watcher:
         strict protocol validation (evaluate) is separate and never affects what is printed."""
         prev = self.state.get(pr.number)
         if prev is None:
-            log.info("PR #%d: new (%s)", pr.number, pr.head[:7])
+            self.log.info("PR #%d: new (%s)", pr.number, pr.head[:7])
         elif prev.get("head") != pr.head:
-            log.info("PR #%d: new HEAD (%s)", pr.number, pr.head[:7])
+            self.log.info("PR #%d: new HEAD (%s)", pr.number, pr.head[:7])
         seen = set(prev.get("reviews", [])) if prev is not None else None
         submitted = sorted((r for r in reviews if r.submitted_at),
                            key=lambda r: (r.submitted_at, r.id))
         for review in submitted:
             # a PR seen for the first time only records its history; later reviews are announced
             if seen is not None and review.id not in seen:
-                log.info("PR #%d: %s", pr.number, first_line(review.body))
+                self.log.info("PR #%d: %s", pr.number, first_line(review.body))
         note = verdict.detail if verdict.stage == WAITING else ""
         if note and (prev is None or prev.get("note") != note):
-            log.info("PR #%d: %s", pr.number, note)
+            self.log.info("PR #%d: %s", pr.number, note)
         entry = {"head": pr.head, "reviews": [r.id for r in submitted], "note": note, "gate": None}
         if self._review_ready(reviews, pr.head, verdict, labels):
             entry["gate"] = "ok" if gate is None else gate
             if prev is None or prev.get("head") != pr.head or prev.get("gate") != entry["gate"]:
                 if gate is None:
-                    log.info("PR #%d: ready to merge%s", pr.number,
+                    self.log.info("PR #%d: ready to merge%s", pr.number,
                              "" if self.merge else " (notify only)")
                 else:
-                    log.info("PR #%d: waiting: %s", pr.number, gate)
+                    self.log.info("PR #%d: waiting: %s", pr.number, gate)
         self.state.set(pr.number, entry)
 
     def _merge(self, pr: OpenPR) -> None:
@@ -315,12 +331,14 @@ class Watcher:
         raw = self.client.pr(pr.number)
         labels = pr_labels(raw)
         if not self._review_ready(reviews, pr.head, verdict, labels):
-            log.info("PR #%d: review state or labels changed, not merging", pr.number)
+            self.log.info("PR #%d: review state or labels changed, not merging", pr.number)
             return
         reason = merge_gate(self.client, raw, pr.head)
         if reason is not None:
-            log.info("PR #%d: not merging: %s", pr.number, reason)
+            self.log.info("PR #%d: not merging: %s", pr.number, reason)
             return
+        if self._stopping():
+            return  # never start a merge write while shutting down
         marker = (pr.head, raw.get("draft"), raw.get("mergeable_state"), labels)
         if self.rejected.get(pr.number) == marker:
             return  # same rejected situation: no repeated requests
@@ -329,6 +347,9 @@ class Watcher:
         except TransientGhError as exc:
             if self._merged_now(pr.number):  # e.g. a 502 after GitHub already merged it
                 return
+            if self._stopping():
+                self._interrupted(pr.number)
+                return
             # Outcome unknown or temporarily refused: nothing is recorded, so the next poll
             # re-verifies every gate from GitHub and retries the same HEAD. Raising lets the
             # per-PR guard log it once and apply the usual error backoff.
@@ -336,17 +357,23 @@ class Watcher:
         except GhError as exc:
             if self._merged_now(pr.number):  # e.g. a timeout after GitHub already merged it
                 return
+            if self._stopping():  # outcome unknown: record nothing, re-verify on the next run
+                self._interrupted(pr.number)
+                return
             self.rejected[pr.number] = marker
-            log.warning("PR #%d: merge rejected: %s", pr.number, exc)
+            self.log.warning("PR #%d: merge rejected: %s", pr.number, exc)
             return
         self.rejected.pop(pr.number, None)
-        log.info("PR #%d: merged (squash, %s)", pr.number, pr.head[:7])
+        self.log.info("PR #%d: merged (squash, %s)", pr.number, pr.head[:7])
         self.state.drop(pr.number)
+
+    def _interrupted(self, number: int) -> None:
+        self.log.warning("PR #%d: merge interrupted; outcome unknown", number)
 
     def _merged_now(self, number: int) -> bool:
         try:
             if self.client.pr(number).get("merged"):
-                log.info("PR #%d: merged", number)
+                self.log.info("PR #%d: merged", number)
                 self.state.drop(number)
                 return True
         except GhError:
@@ -355,9 +382,118 @@ class Watcher:
 
     def _finished(self, number: int) -> None:
         raw = self.client.pr(number)  # a GhError keeps the entry; retried next poll
-        log.info("PR #%d: %s", number, "merged" if raw.get("merged") else "closed")
+        self.log.info("PR #%d: %s", number, "merged" if raw.get("merged") else "closed")
         self.rejected.pop(number, None)
         self.state.drop(number)
+
+
+class RepoLog(logging.LoggerAdapter):
+    """Prefixes every message with a fixed, already padded repository label."""
+
+    def __init__(self, logger, prefix: str):
+        super().__init__(logger, {})
+        self.prefix = prefix
+
+    def process(self, msg, kwargs):
+        return f"{self.prefix}{msg}", kwargs
+
+
+ANSI_PALETTE = (36, 32, 33, 35, 34, 96, 92, 93, 95, 94)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def color_enabled() -> bool:
+    return sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+
+
+def repo_labels(repos: Sequence[str], color: bool = False) -> dict:
+    """Map repo -> log prefix. Name only, owner/repo for colliding names; `]` is padded so every
+    `PR #` starts in the same column (padding ignores ANSI codes)."""
+    names = [r.split("/", 1)[1] for r in repos]
+    shown = {r: (r if names.count(r.split("/", 1)[1]) > 1 else r.split("/", 1)[1])
+             for r in repos}
+    plain = {r: f"[{shown[r]}]" for r in repos}
+    width = max(len(v) for v in plain.values())
+    labels = {}
+    for r in repos:
+        text = plain[r]
+        if color:
+            code = ANSI_PALETTE[zlib.crc32(r.encode("utf-8")) % len(ANSI_PALETTE)]
+            text = f"\x1b[{code}m{text}\x1b[0m"
+        labels[r] = text + " " * (width - len(plain[r]) + 1)
+    return labels
+
+
+def resolve_target(arg: str) -> str:
+    """'.' -> this checkout's origin; a path (absolute, ./, ../, ~) -> that checkout's origin;
+    anything else -> owner/repo."""
+    if arg == ".":
+        return resolve_repo_arg(arg)
+    if arg.startswith(("/", "./", "../", "~", ".\\", "..\\")) or os.path.isabs(arg):
+        return resolve_repo_dir(Path(arg).expanduser(), arg)
+    return canonical_repo(arg)
+
+
+def watch_many(repos: Sequence[str], merge: Optional[int], trusted_args: Sequence[str]) -> int:
+    """Watch several repositories concurrently, one worker thread per repository."""
+    labels = repo_labels(repos, color_enabled())
+    stop = threading.Event()
+    crashed: set = set()
+    try:
+        with ExitStack() as stack:
+            for repo in repos:
+                try:
+                    stack.enter_context(merger_lock(repo))
+                except BadCatError as exc:
+                    raise BadCatError(f"{repo}: {exc}") from exc
+            clients = {repo: GhClient(repo) for repo in repos}
+            if trusted_args:
+                trusted = frozenset(t.lower() for t in trusted_args)
+            else:
+                try:
+                    trusted = frozenset({clients[repos[0]].viewer().lower()})
+                except (GhError, KeyError) as exc:
+                    raise BadCatError(f"cannot determine the authenticated gh user: {exc}") from exc
+            threads = []
+            for repo in repos:
+                logger = RepoLog(log, labels[repo])
+                watcher = Watcher(repo, clients[repo], NotifyState(state_path(repo), logger),
+                                  trusted, merge, logger=logger, stop=stop)
+                logger.info("Watching %s (%s; trusted reviewers: %s)", repo,
+                            f"merge enabled (+{merge})" if merge is not None else "notify only",
+                            ", ".join(sorted(trusted)))
+                threads.append(threading.Thread(
+                    target=_worker, args=(repo, watcher, logger, stop, crashed),
+                    name=f"badcat-{repo}", daemon=True))
+            try:
+                for t in threads:
+                    t.start()
+                while any(t.is_alive() for t in threads):
+                    for t in threads:
+                        t.join(0.5)
+                return 1 if len(crashed) == len(repos) else 0
+            except KeyboardInterrupt:
+                stop.set()
+                log.info("stopping")
+                try:
+                    for t in threads:
+                        if t.ident is not None:
+                            t.join()
+                except KeyboardInterrupt:
+                    return 130  # second Ctrl+C: leave now; the OS releases the locks
+                log.info("stopped")
+                return 130
+    except MissCatError as exc:
+        print(f"badcat: {exc}", file=sys.stderr)
+        return 2
+
+
+def _worker(repo: str, watcher: Watcher, logger, stop: threading.Event, crashed: set) -> None:
+    try:
+        watcher.run(stop)
+    except Exception:  # only this repository's worker ends; the others keep running
+        crashed.add(repo)
+        logger.exception("worker stopped after an unexpected error")
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -375,12 +511,17 @@ def main(argv: Optional[list] = None) -> int:
             "CI is discovered automatically: every check run, workflow run and commit status on the\n"
             "HEAD must pass, and at least one GitHub Actions check must have succeeded (skipped\n"
             "does not count). Branch protection stays authoritative for required checks.\n"
-            "'.' means the current Git repository's `origin` remote (github.com only).\n"
+            "'.' means the current Git repository's `origin` remote (github.com only); a path\n"
+            "(absolute, ./x, ../x or ~/x) means that checkout's `origin`; otherwise owner/repo.\n"
+            "Several repositories are watched concurrently in one process (one worker each);\n"
+            "duplicates are watched once, every log line gets a [repo] label (owner/repo when names\n"
+            "collide; colored only on a TTY without NO_COLOR), and if any repository's lock is\n"
+            "unavailable nothing starts (exit 2). Ctrl+C stops all workers (exit 130).\n"
             "Disable any other automatic merger for the repository when using --merge."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("repo", metavar="owner/repo|.")
+    parser.add_argument("repo", nargs="+", metavar="owner/repo|.|PATH")
     parser.add_argument("--merge", nargs="?", const=1, default=None, type=int,
                         choices=(1, 2), metavar="{1,2}",
                         help="squash-merge after +1 (1) or +1 then +2 (2); bare --merge means 1; omitted: notify only")
@@ -394,9 +535,12 @@ def main(argv: Optional[list] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
     try:
-        repo = resolve_repo_arg(args.repo)
+        repos = list(dict.fromkeys(resolve_target(a) for a in args.repo))
         if shutil.which("gh") is None:
             raise BadCatError("required CLI not found on PATH: gh")
+        if len(repos) > 1:
+            return watch_many(repos, args.merge, args.trusted_reviewer)
+        repo = repos[0]
         with merger_lock(repo):
             client = GhClient(repo)
             if args.trusted_reviewer:
