@@ -150,6 +150,8 @@ class GhClient:
             raise GhError(str(exc)) from exc
         if proc.returncode == 0:
             return
+        if proc.returncode < 0:  # killed by a signal (e.g. Ctrl+C): the outcome is unknown
+            raise TransientGhError(f"gh was terminated by signal {-proc.returncode}")
         status, headers = _http_head(proc.stdout or "")
         message = (proc.stderr or "").strip() or (
             f"HTTP {status}" if status else f"gh exited {proc.returncode}")

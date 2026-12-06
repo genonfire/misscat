@@ -1081,7 +1081,12 @@ class ResolveTargetTests(unittest.TestCase):
         with mock.patch.object(cli, "LOCK_ROOT", self.root / "locks"), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["me/ok", str(plain)]), 2)
-            self.assertEqual(cli.main([str(self.root / "missing")]), 2)
+            for bad in (str(self.root / "missing"), str(self.root / "one" / ".git" / "HEAD")):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.main([bad]), 2)
+                self.assertIn("is not a directory", err.getvalue())
+                self.assertNotIn("git is not available", err.getvalue())
         self.assertFalse((self.root / "locks").exists())
 
 
@@ -1193,7 +1198,7 @@ class WatchManyTests(unittest.TestCase):
         with cli.merger_lock("o/b"):
             code = self.run_many({"o/a": a, "o/b": b}, lambda: False)
         self.assertEqual(code, 2)
-        self.assertIn("o/b", self.err)
+        self.assertEqual(self.err.count("o/b"), 1)
         self.assertEqual(a.calls, [])
         self.assertTrue(self.lock_free("o/a"))
 
@@ -1204,6 +1209,14 @@ class WatchManyTests(unittest.TestCase):
         self.assertIn("stopped", self.stream.getvalue())
         self.assertTrue(self.lock_free("o/a") and self.lock_free("o/b"))
         self.assertFalse([t for t in threading.enumerate() if t.name.startswith("badcat-")])
+
+
+class SignalKilledMergeTests(unittest.TestCase):
+    def test_merge_killed_by_signal_is_transient(self):
+        proc = subprocess.CompletedProcess([], -2, stdout="", stderr="")
+        with mock.patch("badcat.github.subprocess.run", return_value=proc):
+            with self.assertRaises(TransientGhError):
+                GhClient("o/r").merge(1, A)
 
 
 class StopMergeTests(unittest.TestCase):

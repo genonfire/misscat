@@ -442,10 +442,7 @@ def watch_many(repos: Sequence[str], merge: Optional[int], trusted_args: Sequenc
     try:
         with ExitStack() as stack:
             for repo in repos:
-                try:
-                    stack.enter_context(merger_lock(repo))
-                except BadCatError as exc:
-                    raise BadCatError(f"{repo}: {exc}") from exc
+                stack.enter_context(merger_lock(repo))  # the message already names the repo
             clients = {repo: GhClient(repo) for repo in repos}
             if trusted_args:
                 trusted = frozenset(t.lower() for t in trusted_args)

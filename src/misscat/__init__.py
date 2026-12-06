@@ -421,6 +421,8 @@ def resolve_repo_dir(path=None, label: str = ".") -> str:
     Never changes the process working directory; `label` only names the argument in messages.
     """
     where = "the current" if path is None else "the"
+    if path is not None and not Path(path).is_dir():
+        raise MissCatError(f"'{label}' is not a directory")
     if _local_git("rev-parse", "--is-inside-work-tree", cwd=path).returncode != 0:
         raise MissCatError(f"'{label}' requires running inside a Git repository")
     result = _local_git("remote", "get-url", "origin", cwd=path)
