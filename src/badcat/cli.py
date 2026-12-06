@@ -10,10 +10,9 @@ import re
 import sys
 import threading
 import time
-import zlib
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from misscat import (GhError, MissCatError, _write_atomic, canonical_repo, resolve_repo_arg,
                      resolve_repo_dir)
@@ -398,7 +397,10 @@ class RepoLog(logging.LoggerAdapter):
         return f"{self.prefix}{msg}", kwargs
 
 
-ANSI_PALETTE = (36, 32, 33, 35, 34, 96, 92, 93, 95, 94)
+COLORS = {"red": 31, "green": 32, "yellow": 33, "blue": 34, "magenta": 35, "cyan": 36,
+          "white": 37, "bright-red": 91, "bright-green": 92, "bright-yellow": 93,
+          "bright-blue": 94, "bright-magenta": 95, "bright-cyan": 96, "bright-white": 97}
+DEFAULT_COLOR = "blue"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -406,9 +408,12 @@ def color_enabled() -> bool:
     return sys.stderr.isatty() and not os.environ.get("NO_COLOR")
 
 
-def repo_labels(repos: Sequence[str], color: bool = False) -> dict:
+def repo_labels(repos: Sequence[str], color: bool = False,
+                overrides: Optional[Mapping[str, str]] = None) -> dict:
     """Map repo -> log prefix. Name only, owner/repo for colliding names; `]` is padded so every
-    `PR #` starts in the same column (padding ignores ANSI codes)."""
+    `PR #` starts in the same column (padding ignores ANSI codes). With color, each label is
+    COLORS[overrides.get(repo, DEFAULT_COLOR)]."""
+    overrides = overrides or {}
     names = [r.split("/", 1)[1] for r in repos]
     shown = {r: (r if names.count(r.split("/", 1)[1]) > 1 else r.split("/", 1)[1])
              for r in repos}
@@ -418,10 +423,20 @@ def repo_labels(repos: Sequence[str], color: bool = False) -> dict:
     for r in repos:
         text = plain[r]
         if color:
-            code = ANSI_PALETTE[zlib.crc32(r.encode("utf-8")) % len(ANSI_PALETTE)]
+            code = COLORS[overrides.get(r, DEFAULT_COLOR)]
             text = f"\x1b[{code}m{text}\x1b[0m"
         labels[r] = text + " " * (width - len(plain[r]) + 1)
     return labels
+
+
+def split_color(arg: str) -> tuple:
+    """'target[:color]' -> (target, color | None). An existing path, or no ':', has no color."""
+    if ":" not in arg or Path(arg).expanduser().exists():
+        return arg, None
+    target, color = arg.rsplit(":", 1)
+    if color not in COLORS:
+        raise BadCatError(f"unknown color {color!r} in {arg!r}; available: {', '.join(COLORS)}")
+    return target, color
 
 
 def resolve_target(arg: str) -> str:
@@ -434,9 +449,10 @@ def resolve_target(arg: str) -> str:
     return canonical_repo(arg)
 
 
-def watch_many(repos: Sequence[str], merge: Optional[int], trusted_args: Sequence[str]) -> int:
+def watch_many(repos: Sequence[str], merge: Optional[int], trusted_args: Sequence[str],
+               overrides: Optional[Mapping[str, str]] = None) -> int:
     """Watch several repositories concurrently, one worker thread per repository."""
-    labels = repo_labels(repos, color_enabled())
+    labels = repo_labels(repos, color_enabled(), overrides)
     stop = threading.Event()
     crashed: set = set()
     try:
@@ -512,8 +528,10 @@ def main(argv: Optional[list] = None) -> int:
             "(absolute, ./x, ../x or ~/x) means that checkout's `origin`; otherwise owner/repo.\n"
             "Several repositories are watched concurrently in one process (one worker each);\n"
             "duplicates are watched once, every log line gets a [repo] label (owner/repo when names\n"
-            "collide; colored only on a TTY without NO_COLOR), and if any repository's lock is\n"
-            "unavailable nothing starts (exit 2). Ctrl+C stops all workers (exit 130).\n"
+            "collide), and if any repository's lock is unavailable nothing starts (exit 2).\n"
+            "Ctrl+C stops all workers (exit 130).\n"
+            "Labels are blue by default (only on a TTY without NO_COLOR); append :color to a\n"
+            "target to change it, e.g. ~/git/x:green. Colors: " + ", ".join(COLORS) + ".\n"
             "Disable any other automatic merger for the repository when using --merge."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -532,11 +550,20 @@ def main(argv: Optional[list] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
     try:
-        repos = list(dict.fromkeys(resolve_target(a) for a in args.repo))
+        overrides: dict = {}
+        repos_seen: list = []
+        for a in args.repo:
+            target, color = split_color(a)
+            r = resolve_target(target)
+            if color is not None:
+                if overrides.setdefault(r, color) != color:
+                    raise BadCatError(f"{r} has conflicting colors: {overrides[r]}, {color}")
+            repos_seen.append(r)
+        repos = list(dict.fromkeys(repos_seen))
         if shutil.which("gh") is None:
             raise BadCatError("required CLI not found on PATH: gh")
         if len(repos) > 1:
-            return watch_many(repos, args.merge, args.trusted_reviewer)
+            return watch_many(repos, args.merge, args.trusted_reviewer, overrides)
         repo = repos[0]
         with merger_lock(repo):
             client = GhClient(repo)

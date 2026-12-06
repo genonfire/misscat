@@ -1002,13 +1002,36 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(plain["n/typewriter"], "[typewriter]" + " " * 9)
         self.assertEqual(plain["n/three-kingdoms-gis"], "[three-kingdoms-gis] ")
 
-    def test_color_wraps_only_the_label_and_is_stable(self):
-        a = cli.repo_labels(["n/typewriter", "n/three-kingdoms-gis"], True)
-        b = cli.repo_labels(["n/typewriter", "n/three-kingdoms-gis"], True)
-        self.assertEqual(a, b)
-        text = a["n/typewriter"]
-        self.assertTrue(text.startswith("\x1b[") and text.endswith("\x1b[0m" + " " * 9))
+    def test_default_color_is_blue_on_the_label_only(self):
+        repos = ["n/typewriter", "n/three-kingdoms-gis"]
+        labels = cli.repo_labels(repos, True)
+        self.assertEqual(labels["n/typewriter"], "\x1b[34m[typewriter]\x1b[0m" + " " * 9)
+        self.assertEqual(labels["n/three-kingdoms-gis"], "\x1b[34m[three-kingdoms-gis]\x1b[0m ")
         self.assertNotIn("\x1b", cli.repo_labels(["n/typewriter"], False)["n/typewriter"])
+
+    def test_override_colors_only_that_repo_and_keeps_alignment(self):
+        repos = ["n/typewriter", "n/three-kingdoms-gis", "n/x"]
+        ov = {"n/typewriter": "green", "n/x": "bright-red"}
+        labels = cli.repo_labels(repos, True, ov)
+        self.assertTrue(labels["n/typewriter"].startswith("\x1b[32m[typewriter]\x1b[0m"))
+        self.assertTrue(labels["n/three-kingdoms-gis"].startswith("\x1b[34m["))
+        self.assertTrue(labels["n/x"].startswith("\x1b[91m[x]\x1b[0m"))
+        cols = {cli.ANSI_RE.sub("", f"t I {p}PR #1").index("PR #") for p in labels.values()}
+        self.assertEqual(len(cols), 1)
+        plain = cli.repo_labels(repos, False, ov)
+        self.assertNotIn("\x1b", "".join(plain.values()))
+
+    def test_split_color(self):
+        self.assertEqual(cli.split_color("o/r"), ("o/r", None))
+        self.assertEqual(cli.split_color("o/r:green"), ("o/r", "green"))
+        self.assertEqual(cli.split_color("~/x:bright-cyan"), ("~/x", "bright-cyan"))
+        with self.assertRaises(cli.BadCatError) as ctx:
+            cli.split_color("o/r:purple")
+        self.assertIn("bright-white", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "a:green"
+            d.mkdir()
+            self.assertEqual(cli.split_color(str(d)), (str(d), None))
 
     def test_name_collision_uses_owner_repo_for_those_only(self):
         labels = cli.repo_labels(["a/x", "b/x", "c/y"])
@@ -1073,7 +1096,39 @@ class ResolveTargetTests(unittest.TestCase):
             self.assertEqual(seen["repo"], "me/one")
             many.return_value = 0
             cli.main([str(self.root / "one"), "me/two", "me/one", "ME/TWO", "--merge"])
-            many.assert_called_once_with(["me/one", "me/two"], 1, [])
+            many.assert_called_once_with(["me/one", "me/two"], 1, [], {})
+
+    def test_colors_are_collected_per_repository(self):
+        with mock.patch.object(cli, "watch_many", return_value=0) as many, \
+             mock.patch.object(cli.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(cli, "LOCK_ROOT", self.root / "locks"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([f"{self.root / 'one'}:green", "ME/ONE", "me/two"]), 0)
+            many.assert_called_once_with(["me/one", "me/two"], None, [], {"me/one": "green"})
+            many.reset_mock()
+            cli.main(["me/a:red", "me/a:red", "me/b"])
+            many.assert_called_once_with(["me/a", "me/b"], None, [], {"me/a": "red"})
+
+    def test_bad_or_conflicting_colors_exit_2_before_any_lock(self):
+        for argv in (["o/r:purple", "o/s"], ["o/r:green", "o/r:red", "o/s"], ["o/r:purple"]):
+            with self.subTest(argv=argv), \
+                 mock.patch.object(cli, "LOCK_ROOT", self.root / "locks"), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(argv), 2)
+                self.assertTrue("unknown color" in err.getvalue()
+                                or "conflicting colors" in err.getvalue())
+        self.assertFalse((self.root / "locks").exists())
+
+    def test_directory_with_colon_is_a_path(self):
+        d = self.root / "we:ird"
+        d.mkdir()
+        _git(d, "init", "-q")
+        _git(d, "remote", "add", "origin", "https://github.com/me/weird.git")
+        with contextlib.redirect_stdout(io.StringIO()):
+            target, color = cli.split_color(str(d))
+            self.assertEqual((target, color), (str(d), None))
+            self.assertEqual(cli.resolve_target(target), "me/weird")
 
     def test_bad_path_exits_2_before_any_lock(self):
         plain = self.root / "plain"
