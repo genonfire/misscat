@@ -397,6 +397,25 @@ badcat . --merge=2                         # merge after +1 then +2 (batch-label
 badcat . --merge --trusted-reviewer luna   # trust reviews by this login (default: your gh user)
 ```
 
+### Watching several repositories
+
+Pass several repositories (`owner/repo`, `.`, or a path to a local checkout: absolute, `./x`, `../x` or `~/x`; write a relative directory as `./foo/bar` so it is not read as `owner/repo`) to watch them all in one process:
+
+```bash
+badcat ~/git/neverworkalone/{typewriter,three-kingdoms-gis} --merge
+```
+
+```text
+15:56:08 INFO [typewriter]         PR #11739: +1
+15:56:14 INFO [typewriter]         PR #11739: merged
+15:56:32 INFO [three-kingdoms-gis] PR #322: new
+```
+
+- Each repository gets its own worker thread, state file, lock and backoff; the merge policy and every gate are unchanged, and each `gh` call names its repository explicitly. A slow or failing repository never blocks the others; an unexpected error ends only that repository's worker (logged with its label).
+- Arguments resolve to canonical `owner/repo`; duplicates (`o/r`, `O/R`, a path to the same origin) run once. A single repository behaves exactly as before, with no label.
+- Lines are prefixed with the repository name (`owner/repo` only for repositories whose names collide). The `PR #` column is aligned by padding after the `]` to the longest label; the label is colored per repository only on a TTY and never when `NO_COLOR` is set.
+- If any repository's lock is unavailable, nothing starts (exit 2). Ctrl+C stops every worker, releases the locks and exits 130; a second Ctrl+C exits immediately. No merge is started while stopping, and a merge interrupted with an unknown outcome is reported as such and never recorded; the next run re-verifies every gate.
+
 If a merge request fails temporarily (a GitHub 5xx, a rate limit, a timeout or a dropped connection), BadCat first checks whether GitHub merged the PR anyway; if not, it logs the failure once and, on the next poll, re-verifies every gate (reviews, labels, exact-HEAD CI, mergeability) before retrying the same HEAD. A deterministic refusal such as a draft or branch protection (HTTP 405) or a stale SHA (HTTP 409) is reported once and not re-requested until the PR's state changes.
 
 A PR labeled exactly `no-review` is eligible only when it has both a `+1` and a GitHub approval (`APPROVED`) from trusted reviewers on its current HEAD; protocol reviews alone (`+1`, `+2`) and `batch`/`urgent` labels never make it eligible. The simplest form is one approving review whose first line is `+1` (no `HEAD:` line needed); a protocol `+1` comment plus a separate approval also works. This applies to both `--merge=1` and `--merge=2`, and CI and mergeability gates still apply. A later `-1`, change request or comment review from a trusted reviewer on that HEAD, or dismissing the approval, revokes it. Labels and reviews are re-read from GitHub just before a merge. The read-only `badcat-host` Chrome host likewise emits no `+1` event for a `no-review` PR (like a draft), and emits one again once the label is removed. MissCat skips `no-review` PRs too.

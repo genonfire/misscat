@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -981,6 +983,290 @@ class PackagingTests(unittest.TestCase):
                 eps = z.read(next(n for n in names if n.endswith("entry_points.txt"))).decode()
             self.assertIn("badcat = badcat.cli:main", eps)
             self.assertIn("misscat = misscat:main", eps)
+
+
+class LabelTests(unittest.TestCase):
+    def columns(self, color):
+        repos = ["n/typewriter", "n/three-kingdoms-gis", "n/x"]
+        cols = []
+        for repo, prefix in cli.repo_labels(repos, color).items():
+            line = cli.ANSI_RE.sub("", f"15:56:08 INFO {prefix}PR #1: new")
+            cols.append(line.index("PR #"))
+        return cols
+
+    def test_pr_column_is_aligned_with_and_without_color(self):
+        for color in (False, True):
+            with self.subTest(color=color):
+                self.assertEqual(len(set(self.columns(color))), 1)
+        plain = cli.repo_labels(["n/typewriter", "n/three-kingdoms-gis"])
+        self.assertEqual(plain["n/typewriter"], "[typewriter]" + " " * 9)
+        self.assertEqual(plain["n/three-kingdoms-gis"], "[three-kingdoms-gis] ")
+
+    def test_color_wraps_only_the_label_and_is_stable(self):
+        a = cli.repo_labels(["n/typewriter", "n/three-kingdoms-gis"], True)
+        b = cli.repo_labels(["n/typewriter", "n/three-kingdoms-gis"], True)
+        self.assertEqual(a, b)
+        text = a["n/typewriter"]
+        self.assertTrue(text.startswith("\x1b[") and text.endswith("\x1b[0m" + " " * 9))
+        self.assertNotIn("\x1b", cli.repo_labels(["n/typewriter"], False)["n/typewriter"])
+
+    def test_name_collision_uses_owner_repo_for_those_only(self):
+        labels = cli.repo_labels(["a/x", "b/x", "c/y"])
+        self.assertEqual(labels["a/x"], "[a/x] ")
+        self.assertEqual(labels["b/x"], "[b/x] ")
+        self.assertEqual(labels["c/y"], "[y]   ")
+
+    def test_color_needs_tty_and_no_no_color(self):
+        with mock.patch.object(cli.sys.stderr, "isatty", create=True, return_value=True), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+            self.assertTrue(cli.color_enabled())
+            os.environ["NO_COLOR"] = "1"
+            self.assertFalse(cli.color_enabled())
+        with mock.patch.object(cli.sys.stderr, "isatty", create=True, return_value=False):
+            os.environ.pop("NO_COLOR", None)
+            self.assertFalse(cli.color_enabled())
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+class ResolveTargetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name, origin in (("one", "https://github.com/Me/One.git"), ("two", "git@github.com:me/two.git")):
+            d = self.root / name
+            d.mkdir()
+            _git(d, "init", "-q")
+            _git(d, "remote", "add", "origin", origin)
+
+    def test_paths_resolve_without_changing_cwd(self):
+        cwd = os.getcwd()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.resolve_target(str(self.root / "one")), "me/one")
+            os.chdir(self.root)
+            try:
+                self.assertEqual(cli.resolve_target("./two"), "me/two")
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(cli.resolve_target("Me/One"), "me/one")
+        self.assertEqual(os.getcwd(), cwd)
+        self.assertIn("resolved", out.getvalue())
+
+    def test_main_dedups_and_single_result_uses_single_path(self):
+        seen = {}
+        class W:
+            def __init__(self, repo, client, state, trusted, merge):
+                seen["repo"] = repo
+            def run_forever(self):
+                pass
+        with mock.patch.object(cli, "Watcher", W), mock.patch.object(cli, "watch_many") as many, \
+             mock.patch.object(cli.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(cli.GhClient, "viewer", return_value="me"), \
+             mock.patch.object(cli, "LOCK_ROOT", self.root / "locks"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([str(self.root / "one"), "ME/ONE", "me/one"]), 0)
+            many.assert_not_called()
+            self.assertEqual(seen["repo"], "me/one")
+            many.return_value = 0
+            cli.main([str(self.root / "one"), "me/two", "me/one", "ME/TWO", "--merge"])
+            many.assert_called_once_with(["me/one", "me/two"], 1, [])
+
+    def test_bad_path_exits_2_before_any_lock(self):
+        plain = self.root / "plain"
+        plain.mkdir()
+        with mock.patch.object(cli, "LOCK_ROOT", self.root / "locks"), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["me/ok", str(plain)]), 2)
+            for bad in (str(self.root / "missing"), str(self.root / "one" / ".git" / "HEAD")):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.main([bad]), 2)
+                self.assertIn("is not a directory", err.getvalue())
+                self.assertNotIn("git is not available", err.getvalue())
+        self.assertFalse((self.root / "locks").exists())
+
+
+class WatchManyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name, value in (("LOCK_ROOT", self.root / "locks"), ("CONFIG_DIR", self.root / "conf"),
+                            ("POLL_INTERVAL", 0.02), ("ERROR_BACKOFF", (0.02,))):
+            p = mock.patch.object(cli, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.stream = io.StringIO()
+        handler = logging.StreamHandler(self.stream)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+        cli.log.addHandler(handler)
+        old = cli.log.level
+        cli.log.setLevel(logging.INFO)
+        self.addCleanup(cli.log.removeHandler, handler)
+        self.addCleanup(cli.log.setLevel, old)
+        p = mock.patch.object(cli.shutil, "which", return_value="/usr/bin/gh")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_many(self, clients, until, merge=1, release=None, timeout=10):
+        import _thread
+        done = threading.Event()
+        def interrupter():
+            end = time.time() + timeout
+            while time.time() < end and not until() and not done.is_set():
+                time.sleep(0.01)
+            if done.is_set():
+                return
+            _thread.interrupt_main()
+            time.sleep(0.2)
+            if release:
+                release.set()
+        t = threading.Thread(target=interrupter, daemon=True)
+        t.start()
+        with mock.patch.object(cli, "GhClient", side_effect=lambda repo: clients[repo]), \
+             mock.patch.object(cli, "color_enabled", return_value=False), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.watch_many(list(clients), merge, ["me"])
+        done.set()
+        t.join()
+        self.err = err.getvalue()
+        return code
+
+    def lock_free(self, repo):
+        with cli.merger_lock(repo):
+            return True
+
+    def test_same_pr_number_merge_targets_stay_isolated(self):
+        a, b = FakeClient(), FakeClient(reviews=[])
+        code = self.run_many({"o/alpha": a, "o/beta-long": b},
+                             lambda: bool(a.calls) and "[beta-long] PR #7: new" in self.stream.getvalue())
+        self.assertEqual(code, 130)
+        self.assertEqual(a.calls, [("merge", 7, A)])
+        self.assertEqual(b.calls, [])
+        self.assertEqual(cli.NotifyState(cli.state_path("o/alpha")).prs, {})
+        self.assertIn("7", cli.NotifyState(cli.state_path("o/beta-long")).prs)
+        self.assertTrue(self.lock_free("o/alpha") and self.lock_free("o/beta-long"))
+        out = self.stream.getvalue()
+        cols = {line.index("PR #") for line in out.splitlines()
+                if "PR #" in line and " INFO " in line}
+        self.assertEqual(len(cols), 1)
+        self.assertIn("[alpha]     PR #7: merged (squash", out)
+        self.assertIn("[beta-long] PR #7: new", out)
+
+    def test_slow_repository_does_not_block_another(self):
+        a, b = FakeClient(), FakeClient()
+        gate = threading.Event()
+        def slow():
+            gate.wait(10)
+            return []
+        b.open_prs = slow
+        code = self.run_many({"o/a": a, "o/b": b}, lambda: bool(a.calls), release=gate)
+        self.assertEqual(code, 130)
+        self.assertEqual(a.calls, [("merge", 7, A)])
+
+    def test_gh_error_is_labelled_and_isolated(self):
+        a, b = FakeClient(), FakeClient()
+        b.fail["open_prs"] = "boom"
+        code = self.run_many({"o/aa": a, "o/b": b}, lambda: bool(a.calls))
+        self.assertEqual(code, 130)
+        self.assertRegex(self.stream.getvalue(), r"WARNING \[b\]  +cannot list PRs: boom")
+        self.assertEqual(a.calls, [("merge", 7, A)])
+
+    def test_unexpected_error_ends_only_that_worker(self):
+        a, b = FakeClient(), FakeClient()
+        def bad():
+            raise RuntimeError("kaboom")
+        b.open_prs = bad
+        code = self.run_many({"o/aa": a, "o/b": b}, lambda: bool(a.calls))
+        self.assertEqual(code, 130)
+        self.assertRegex(self.stream.getvalue(), r"ERROR \[b\]  +worker stopped")
+        self.assertIn("kaboom", self.stream.getvalue())
+
+    def test_all_workers_crashing_exits_1(self):
+        a, b = FakeClient(), FakeClient()
+        def bad():
+            raise RuntimeError("kaboom")
+        a.open_prs = b.open_prs = bad
+        self.assertEqual(self.run_many({"o/a": a, "o/b": b}, lambda: False), 1)
+
+    def test_unavailable_lock_fails_everything_and_releases_others(self):
+        a, b = FakeClient(), FakeClient()
+        with cli.merger_lock("o/b"):
+            code = self.run_many({"o/a": a, "o/b": b}, lambda: False)
+        self.assertEqual(code, 2)
+        self.assertEqual(self.err.count("o/b"), 1)
+        self.assertEqual(a.calls, [])
+        self.assertTrue(self.lock_free("o/a"))
+
+    def test_ctrl_c_stops_workers_and_releases_locks(self):
+        a, b = FakeClient(reviews=[]), FakeClient(reviews=[])
+        code = self.run_many({"o/a": a, "o/b": b}, lambda: self.stream.getvalue().count("new") >= 2)
+        self.assertEqual(code, 130)
+        self.assertIn("stopped", self.stream.getvalue())
+        self.assertTrue(self.lock_free("o/a") and self.lock_free("o/b"))
+        self.assertFalse([t for t in threading.enumerate() if t.name.startswith("badcat-")])
+
+
+class SignalKilledMergeTests(unittest.TestCase):
+    def test_merge_killed_by_signal_is_transient(self):
+        proc = subprocess.CompletedProcess([], -2, stdout="", stderr="")
+        with mock.patch("badcat.github.subprocess.run", return_value=proc):
+            with self.assertRaises(TransientGhError):
+                GhClient("o/r").merge(1, A)
+
+
+class StopMergeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def watcher(self, client, stop=None):
+        return cli.Watcher("o/r", client, cli.NotifyState(self.dir / "s.json"), ME, 1,
+                           sleep=lambda s: None, stop=stop)
+
+    def test_no_merge_is_started_while_stopping(self):
+        client, stop = FakeClient(), threading.Event()
+        stop.set()
+        self.watcher(client, stop).cycle()
+        self.assertEqual(client.calls, [])
+
+    def test_interrupted_merge_records_nothing_and_is_retried_later(self):
+        stop = threading.Event()
+        class Client(FakeClient):
+            def merge(self, n, sha):
+                stop.set()
+                raise misscat.GhError("killed")
+        w = self.watcher(Client(), stop)
+        with self.assertLogs("badcat", "WARNING") as logs:
+            w.cycle()
+        self.assertTrue(any("merge interrupted; outcome unknown" in m for m in logs.output))
+        self.assertFalse(any("rejected" in m for m in logs.output))
+        self.assertEqual(w.rejected, {})
+        self.assertIn("7", w.state.prs)
+        again = FakeClient()
+        self.watcher(again).cycle()
+        self.assertEqual(again.calls, [("merge", 7, A)])
+
+    def test_interrupted_but_actually_merged_is_reported_merged(self):
+        stop = threading.Event()
+        class Client(FakeClient):
+            def merge(self, n, sha):
+                stop.set()
+                self.raw["merged"] = True
+                raise misscat.GhError("timeout")
+        w = self.watcher(Client(), stop)
+        w.cycle()
+        self.assertNotIn("7", w.state.prs)
+
+    def test_single_mode_log_has_no_prefix(self):
+        with self.assertLogs("badcat", "INFO") as logs:
+            self.watcher(FakeClient(reviews=[])).cycle()
+        self.assertEqual(logs.output[0], f"INFO:badcat:PR #7: new ({A[:7]})")
 
 
 if __name__ == "__main__":

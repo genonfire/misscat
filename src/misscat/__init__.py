@@ -52,7 +52,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-__version__ = "1.7.4"
+__version__ = "1.8.0"
 
 log = logging.getLogger("misscat")
 # Reviewer tool activity (exec/MCP/tool/web search). Successful lines show only with --loud;
@@ -407,11 +407,30 @@ def parse_github_remote(url: str) -> str:
         raise MissCatError("origin remote is not a valid github.com owner/repo") from None
 
 
-def _local_git(*args: str) -> subprocess.CompletedProcess:
+def _local_git(*args: str, cwd=None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+        return subprocess.run(["git", *args], capture_output=True, text=True, check=False,
+                              cwd=cwd)
     except OSError:
         raise MissCatError("git is not available; cannot resolve '.'") from None
+
+
+def resolve_repo_dir(path=None, label: str = ".") -> str:
+    """Canonical owner/repo of the Git checkout at `path` (cwd when None) from its origin remote.
+
+    Never changes the process working directory; `label` only names the argument in messages.
+    """
+    where = "the current" if path is None else "the"
+    if path is not None and not Path(path).is_dir():
+        raise MissCatError(f"'{label}' is not a directory")
+    if _local_git("rev-parse", "--is-inside-work-tree", cwd=path).returncode != 0:
+        raise MissCatError(f"'{label}' requires running inside a Git repository")
+    result = _local_git("remote", "get-url", "origin", cwd=path)
+    if result.returncode != 0 or not result.stdout.strip():
+        raise MissCatError(f"'{label}' requires an 'origin' remote in {where} Git repository")
+    repo = parse_github_remote(result.stdout)
+    print(f"resolved {label} -> {repo}")
+    return repo
 
 
 def resolve_repo_arg(arg: str) -> str:
@@ -421,14 +440,7 @@ def resolve_repo_arg(arg: str) -> str:
     """
     if arg != ".":
         return canonical_repo(arg)
-    if _local_git("rev-parse", "--is-inside-work-tree").returncode != 0:
-        raise MissCatError("'.' requires running inside a Git repository")
-    result = _local_git("remote", "get-url", "origin")
-    if result.returncode != 0 or not result.stdout.strip():
-        raise MissCatError("'.' requires an 'origin' remote in the current Git repository")
-    repo = parse_github_remote(result.stdout)
-    print(f"resolved . -> {repo}")
-    return repo
+    return resolve_repo_dir(None, ".")
 
 
 def state_path(repo: str) -> Path:
