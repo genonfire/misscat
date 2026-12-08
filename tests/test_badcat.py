@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -163,6 +164,7 @@ class FakeClient:
         self.status = {"state": "pending", "total_count": 0, "sha": head}
         self.calls, self.fail = [], {}
         self.merge_error = None
+        self.rerun_error = None
         self.open = True
 
     def _maybe_fail(self, name):
@@ -199,6 +201,11 @@ class FakeClient:
             raise misscat.GhError(self.merge_error)
         self.raw["merged"] = True
         self.open = False
+
+    def rerun_workflow(self, run_id):
+        self.calls.append(("rerun", run_id))
+        if self.rerun_error:
+            raise self.rerun_error
 
 
 class WatcherTests(unittest.TestCase):
@@ -828,6 +835,141 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(cli.NotifyState(p).prs, {})
 
 
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def stamp(seconds_ago):
+    return (NOW - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def startup(age=3600, attempt=1, head=A, conclusion="startup_failure", status="completed", id=9):
+    return {**run("CI", head, conclusion, status, id=id), "run_attempt": attempt,
+            "updated_at": stamp(age)}
+
+
+class RerunTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.clock = NOW
+
+    def watcher(self, client, merge=True):
+        return cli.Watcher("o/r", client, cli.NotifyState(self.dir / "s.json"), ME, merge,
+                           now=lambda: self.clock)
+
+    def cycle(self, w):
+        with self.assertLogs("badcat", level="DEBUG") as cm:
+            logging_marker()
+            w.cycle()
+        return [m for m in cm.output if "dummy" not in m]
+
+    def reruns(self, *workflows, merge=True, **kwargs):
+        c = FakeClient(**kwargs)
+        c.workflows = list(workflows)
+        self.cycle(self.watcher(c, merge))
+        return c.calls
+
+    def test_startup_failure_is_rerun_once_and_logged(self):
+        for state in ("clean", "unstable"):
+            with self.subTest(state):
+                c = FakeClient()
+                c.raw["mergeable_state"] = state
+                c.workflows = [startup(attempt=3)]
+                out = self.cycle(self.watcher(c))
+                self.assertEqual(c.calls, [("rerun", 9)])
+                self.assertIn("INFO:badcat:PR #7: re-running workflow CI "
+                              "(startup_failure, attempt 4)", out)
+
+    def test_notify_only_never_reruns(self):
+        self.assertEqual(self.reruns(startup(), merge=False), [])
+
+    def test_unreviewed_pr_is_not_rerun(self):
+        self.assertEqual(self.reruns(startup(), reviews=seq(rev("+1", A))
+                                     + [rev("-1", A, at="2026-01-02T00:00:00Z")]), [])
+        self.assertEqual(self.reruns(startup(), reviews=[]), [])
+
+    def test_only_completed_startup_failure_of_this_head_is_rerun(self):
+        for bad in (dict(conclusion="failure"), dict(conclusion="cancelled"),
+                    dict(conclusion="timed_out"), dict(head=B),
+                    dict(status="in_progress")):
+            with self.subTest(bad):
+                self.assertEqual(self.reruns(startup(**bad)), [])
+
+    def test_closed_or_moved_pr_is_not_rerun(self):
+        for change in (dict(state="closed"), dict(merged=True), dict(head={"sha": B})):
+            with self.subTest(change):
+                c = FakeClient()
+                c.raw.update(change)
+                c.workflows = [startup()]
+                self.cycle(self.watcher(c))
+                self.assertEqual(c.calls, [])
+
+    def test_no_rerun_while_stopping(self):
+        c = FakeClient()
+        c.workflows = [startup()]
+        w = self.watcher(c)
+        w.stop = threading.Event()
+        w.stop.set()
+        self.cycle(w)
+        self.assertEqual(c.calls, [])
+
+    def test_backoff_doubles_and_caps_at_thirty_minutes(self):
+        self.assertEqual([cli.rerun_delay(n) for n in (1, 2, 3, 5, 6, 1000)],
+                         [60, 120, 240, 960, 1800, 1800])
+        for attempt, age, expected in ((1, 59, False), (1, 61, True), (2, 119, False),
+                                       (2, 121, True), (10, 1799, False), (10, 1801, True),
+                                       (500, 1801, True)):
+            with self.subTest(attempt=attempt, age=age):
+                calls = self.reruns(startup(age=age, attempt=attempt))
+                self.assertEqual(calls, [("rerun", 9)] if expected else [])
+
+    def test_missing_or_bad_completion_time_waits_thirty_minutes(self):
+        for value in (None, "yesterday", "2026-01-01T00:00:00"):
+            with self.subTest(value=value):
+                self.clock = NOW
+                c = FakeClient()
+                c.workflows = [{**startup(), "updated_at": value}]
+                w = self.watcher(c)
+                self.cycle(w)
+                self.clock = NOW + timedelta(seconds=1799)
+                self.cycle(w)
+                self.assertEqual(c.calls, [])
+                self.clock = NOW + timedelta(seconds=1800)
+                self.cycle(w)
+                self.assertEqual(c.calls, [("rerun", 9)])
+
+    def test_refused_rerun_warns_once_and_retries_after_thirty_minutes(self):
+        c = FakeClient()
+        c.workflows = [startup()]
+        c.rerun_error = misscat.GhError("cannot be rerun (HTTP 403)")
+        w = self.watcher(c)
+        out = self.cycle(w)
+        self.assertEqual(len([m for m in out if "refused" in m]), 1)
+        self.assertEqual(w.errors, 0)
+        self.clock = NOW + timedelta(seconds=1799)
+        self.cycle(w)
+        self.assertEqual(len(c.calls), 1)
+        for n in (1, 2):  # never gives up, never repeats the same warning
+            self.clock = NOW + timedelta(seconds=1800 * n)
+            out = self.cycle(w)
+            self.assertEqual(len(c.calls), n + 1)
+            self.assertFalse(any("refused" in m for m in out))
+
+    def test_transient_rerun_failure_raises_and_retries_next_cycle(self):
+        c = FakeClient()
+        c.workflows = [startup()]
+        c.rerun_error = TransientGhError("gh: Server Error (HTTP 502)")
+        w = self.watcher(c)
+        out = self.cycle(w)
+        self.assertTrue(any("PR #7: workflow rerun failed temporarily" in m for m in out))
+        self.assertEqual((w.errors, w.rerun_refused), (1, {}))
+        c.rerun_error = None
+        self.cycle(w)
+        self.assertEqual(c.calls, [("rerun", 9)] * 2)
+        self.assertEqual(w.errors, 0)
+
+
 def logging_marker():
     import logging
     logging.getLogger("badcat").info("dummy")
@@ -951,6 +1093,20 @@ class GhClientTests(unittest.TestCase):
             with self.assertRaises(misscat.GhError) as cm:
                 GhClient("o/r").merge(3, A)
             self.assertNotIsInstance(cm.exception, TransientGhError)
+
+    def test_rerun_request_posts_and_classifies_failures(self):
+        client = GhClient("o/r")
+        done = subprocess.CompletedProcess([], 0, "HTTP/2.0 201 Created\n\n{}", "")
+        with mock.patch("badcat.github.subprocess.run", return_value=done) as run_:
+            client.rerun_workflow(9)
+        self.assertEqual(run_.call_args.args[0], ["gh", "api", "--include", "-X", "POST",
+                                                  "repos/o/r/actions/runs/9/rerun"])
+        for status, transient in ((502, True), (403, False)):
+            proc = subprocess.CompletedProcess([], 1, f"HTTP/2.0 {status} X\n\n{{}}", "")
+            with self.subTest(status), mock.patch("badcat.github.subprocess.run", return_value=proc):
+                with self.assertRaises(misscat.GhError) as cm:
+                    client.rerun_workflow(9)
+                self.assertEqual(isinstance(cm.exception, TransientGhError), transient)
 
     def test_timeout_and_nonzero_become_gherror(self):
         client = GhClient("o/r")

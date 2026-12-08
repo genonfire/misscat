@@ -34,7 +34,7 @@ def pr_labels(data: dict) -> frozenset[str]:
 
 
 class TransientGhError(GhError):
-    """A merge request whose outcome is unknown or temporarily refused; safe to re-verify and retry."""
+    """A write request whose outcome is unknown or temporarily refused; safe to re-verify and retry."""
 
 
 def _http_head(stdout: str) -> tuple[Optional[int], dict]:
@@ -54,7 +54,7 @@ def _http_head(stdout: str) -> tuple[Optional[int], dict]:
 
 
 def is_transient(status: Optional[int], headers: dict, returncode: int) -> bool:
-    """Retryable merge failure: a 5xx, a rate limit, or a transport failure with no HTTP response.
+    """Retryable write failure: a 5xx, a rate limit, or a transport failure with no HTTP response.
 
     Every other HTTP answer (405 draft/branch protection, 409 stale SHA, 422, 403...) is
     deterministic for the PR's current state, and so are `gh` auth/usage failures.
@@ -134,18 +134,26 @@ class GhClient:
         return self._api(f"repos/{self.repo}/commits/{sha}/status")
 
     def merge(self, number: int, sha: str) -> None:
-        """Squash merge guarded by the expected HEAD; GitHub rejects it if the head moved.
+        """Squash merge guarded by the expected HEAD; GitHub rejects it if the head moved."""
+        self._write(["gh", "api", "--include", "-X", "PUT", "-f", "merge_method=squash",
+                     "-f", f"sha={sha}", f"repos/{self.repo}/pulls/{number}/merge"], "merge")
+
+    def rerun_workflow(self, run_id: int) -> None:
+        """Re-run all jobs of a finished workflow run."""
+        self._write(["gh", "api", "--include", "-X", "POST",
+                     f"repos/{self.repo}/actions/runs/{run_id}/rerun"], "rerun")
+
+    def _write(self, cmd: list, what: str) -> None:
+        """Run one `gh api --include` write.
 
         `--include` exposes GitHub's real HTTP status so a temporary failure (TransientGhError)
         is told apart from a deterministic refusal (plain GhError) without parsing stderr text.
         """
-        cmd = ["gh", "api", "--include", "-X", "PUT", "-f", "merge_method=squash",
-               "-f", f"sha={sha}", f"repos/{self.repo}/pulls/{number}/merge"]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT,
                                   stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
-            raise TransientGhError(f"merge request timed out after {TIMEOUT}s") from exc
+            raise TransientGhError(f"{what} request timed out after {TIMEOUT}s") from exc
         except OSError as exc:
             raise GhError(str(exc)) from exc
         if proc.returncode == 0:
