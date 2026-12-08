@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -34,6 +35,9 @@ STATE_VERSION = 1
 MERGEABLE_STATES = ("clean", "has_hooks", "draft")
 PASSING = ("success", "neutral", "skipped")
 ACTIONS_APP = "github-actions"  # app slug of check runs created by GitHub Actions workflows
+# Workflow conclusions BadCat re-runs (with --merge): GitHub failed to start the run at all.
+RERUNNABLE = ("startup_failure",)
+RERUN_MAX_DELAY = 1800  # seconds; also the wait after a refused rerun request
 
 
 class BadCatError(MissCatError):
@@ -189,6 +193,24 @@ def merge_gate(client, raw: dict, head: str) -> Optional[str]:
     return ci_gate(client, head)
 
 
+def rerun_delay(run_attempt: int) -> float:
+    """Seconds to wait after attempt `run_attempt` finished: 1, 2, 4... minutes, at most 30."""
+    return min(60 * 2 ** min(max(run_attempt - 1, 0), 10), RERUN_MAX_DELAY)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_time(value) -> Optional[datetime]:
+    """GitHub's ISO-8601 UTC timestamp, or None when absent or unusable."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
 class Watcher:
     def __init__(
         self,
@@ -200,6 +222,7 @@ class Watcher:
         sleep: Callable[[float], None] = time.sleep,
         logger=None,
         stop: Optional[threading.Event] = None,
+        now: Callable[[], datetime] = _utc_now,
     ):
         self.repo, self.client, self.state = repo, client, state
         self.log, self.stop = logger or log, stop
@@ -216,6 +239,9 @@ class Watcher:
         self.errors = 0
         self.last_error: Optional[str] = None
         self.rejected: dict = {}  # PR number -> state at the last deterministic merge rejection
+        self.now = now
+        self.rerun_refused: dict = {}  # run id -> (time, message) of the last refused rerun
+        self.rerun_undated: dict = {}  # (run id, attempt) -> first seen, if GitHub gave no time
 
     def run_forever(self) -> None:
         while True:
@@ -290,8 +316,12 @@ class Watcher:
             if eligible:
                 gate = merge_gate(self.client, raw, pr.head)
         self._report(pr, reviews, verdict, gate, labels)
-        if eligible and gate is None and self.merge and not self._stopping():
-            self._merge(pr)
+        if eligible and self.merge and not self._stopping():
+            if gate is None:
+                self._merge(pr)
+            elif (raw.get("state") == "open" and not raw.get("merged")
+                  and (raw.get("head") or {}).get("sha") == pr.head):
+                self._rerun(pr)
 
     def _report(self, pr: OpenPR, reviews: list, verdict: Verdict, gate: Optional[str],
                 labels: frozenset[str]) -> None:
@@ -365,6 +395,52 @@ class Watcher:
         self.rejected.pop(pr.number, None)
         self.log.info("PR #%d: merged (squash, %s)", pr.number, pr.head[:7])
         self.state.drop(pr.number)
+
+    def _rerun(self, pr: OpenPR) -> None:
+        """Re-run this HEAD's workflows that GitHub failed to start, with no attempt limit."""
+        for run in self.client.workflow_runs(pr.head):
+            run_id = run.get("id")
+            if (run_id is None or run.get("head_sha") != pr.head
+                    or run.get("status") != "completed"
+                    or run.get("conclusion") not in RERUNNABLE):
+                continue
+            now = self.now()
+            refused = self.rerun_refused.get(run_id)
+            if refused and (now - refused[0]).total_seconds() < RERUN_MAX_DELAY:
+                continue
+            if not self._rerun_due(run, now):
+                continue
+            if self._stopping():
+                return  # never start a write while shutting down
+            name = run.get("name") or run_id
+            try:
+                self.client.rerun_workflow(run_id)
+            except TransientGhError as exc:
+                if self._stopping():
+                    return
+                raise GhError(f"workflow rerun failed temporarily, will retry: {exc}") from exc
+            except GhError as exc:
+                if self._stopping():
+                    return
+                if refused is None or refused[1] != str(exc):
+                    self.log.warning("PR #%d: rerun of workflow %s refused: %s",
+                                     pr.number, name, exc)
+                self.rerun_refused[run_id] = (now, str(exc))
+                continue
+            self.rerun_refused.pop(run_id, None)
+            attempt = run.get("run_attempt")
+            self.log.info("PR #%d: re-running workflow %s (%s, attempt %s)", pr.number, name,
+                          run["conclusion"], attempt + 1 if isinstance(attempt, int) else "?")
+
+    def _rerun_due(self, run: dict, now: datetime) -> bool:
+        """Backoff from GitHub's own attempt number and completion time; 30 minutes if unclear."""
+        attempt = run.get("run_attempt")
+        delay = rerun_delay(attempt) if isinstance(attempt, int) else RERUN_MAX_DELAY
+        finished = _parse_time(run.get("updated_at"))
+        if finished is None:  # no completion time: wait the full interval from first sight
+            delay = RERUN_MAX_DELAY
+            finished = self.rerun_undated.setdefault((run["id"], attempt), now)
+        return (now - finished).total_seconds() >= delay
 
     def _interrupted(self, number: int) -> None:
         self.log.warning("PR #%d: merge interrupted; outcome unknown", number)
@@ -524,6 +600,7 @@ def main(argv: Optional[list] = None) -> int:
             "CI is discovered automatically: every check run, workflow run and commit status on the\n"
             "HEAD must pass, and at least one GitHub Actions check must have succeeded (skipped\n"
             "does not count). Branch protection stays authoritative for required checks.\n"
+            "With --merge, a review-ready PR's startup_failure workflows are re-run (backoff up to 30m).\n"
             "'.' means the current Git repository's `origin` remote (github.com only); a path\n"
             "(absolute, ./x, ../x or ~/x) means that checkout's `origin`; otherwise owner/repo.\n"
             "Several repositories are watched concurrently in one process (one worker each);\n"
