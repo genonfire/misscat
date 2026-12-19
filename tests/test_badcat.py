@@ -459,27 +459,35 @@ class WatcherTests(unittest.TestCase):
             self.run_cycle(self.watcher(c, merge=level))
             self.assertEqual(c.calls, [])
 
-    def test_draft_and_non_draft_same_path_and_rejection_reported_once(self):
-        for draft in (False, True):
-            with self.subTest(draft=draft):
-                c = FakeClient(draft=draft)
-                c.raw["mergeable_state"] = "draft" if draft else "clean"
-                c.merge_error = "Pull Request is still a draft (HTTP 405)"
-                w = self.watcher(c, merge=True)
-                _, out = self.run_cycle(w)
-                self.assertTrue(any("merge rejected" in m for m in out))
-                with self.assertLogs("badcat", level="DEBUG"):
-                    logging_marker()
-                    w.cycle()
-                    w.cycle()
-                self.assertEqual(len(c.calls), 1)  # no repeated requests while unchanged
-                self.assertEqual(c.raw["draft"], draft)  # never toggled
-                c.raw["draft"] = False  # state change -> one more attempt
-                c.raw["mergeable_state"] = "has_hooks"
-                with self.assertLogs("badcat", level="DEBUG"):
-                    logging_marker()
-                    w.cycle()
-                self.assertEqual(len(c.calls), 2)
+    def test_non_draft_rejection_reported_once(self):
+        c = FakeClient()
+        c.raw["mergeable_state"] = "clean"
+        c.merge_error = "Branch protection (HTTP 405)"
+        w = self.watcher(c, merge=True)
+        _, out = self.run_cycle(w)
+        self.assertTrue(any("merge rejected" in m for m in out))
+        with self.assertLogs("badcat", level="DEBUG"):
+            logging_marker()
+            w.cycle()
+            w.cycle()
+        self.assertEqual(len(c.calls), 1)  # no repeated requests while unchanged
+        c.raw["mergeable_state"] = "has_hooks"  # state change -> one more attempt
+        with self.assertLogs("badcat", level="DEBUG"):
+            logging_marker()
+            w.cycle()
+        self.assertEqual(len(c.calls), 2)
+
+    def test_draft_is_never_merged_until_ready(self):
+        c = FakeClient(draft=True)
+        c.raw["mergeable_state"] = "draft"
+        w = self.watcher(c, merge=True)
+        self.run_cycle(w)
+        w.cycle()
+        self.assertEqual(c.calls, [])  # no merge request for a draft
+        c.raw["draft"] = False  # marked ready for review
+        c.raw["mergeable_state"] = "clean"
+        w.cycle()
+        self.assertEqual(len(c.calls), 1)
 
     def test_non_ready_never_merges(self):
         cases = {

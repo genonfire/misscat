@@ -29,10 +29,9 @@ LOCK_ROOT = Path.home() / ".cache" / "badcat" / "locks"
 POLL_INTERVAL = 60.0
 ERROR_BACKOFF = (60.0, 120.0, 300.0)
 STATE_VERSION = 1
-# GitHub's own mergeable_state values that do not contradict a merge. "draft" is GitHub's
-# literal label, not a BadCat decision: the merge is still attempted and GitHub's rejection
-# is reported. Everything else (blocked, behind, dirty, unstable, unknown...) fails closed.
-MERGEABLE_STATES = ("clean", "has_hooks", "draft")
+# GitHub's own mergeable_state values that do not contradict a merge. Everything else
+# (draft, blocked, behind, dirty, unstable, unknown...) fails closed; drafts are skipped.
+MERGEABLE_STATES = ("clean", "has_hooks")
 PASSING = ("success", "neutral", "skipped")
 ACTIONS_APP = "github-actions"  # app slug of check runs created by GitHub Actions workflows
 # Workflow conclusions BadCat re-runs (with --merge): GitHub failed to start the run at all.
@@ -184,6 +183,8 @@ def merge_gate(client, raw: dict, head: str) -> Optional[str]:
         return "closed"
     if (raw.get("head") or {}).get("sha") != head:
         return "HEAD moved"
+    if raw.get("draft") or raw.get("mergeable_state") == "draft":
+        return "draft"
     if raw.get("mergeable") is None:
         return "mergeability not computed yet"
     if raw.get("mergeable") is not True:
